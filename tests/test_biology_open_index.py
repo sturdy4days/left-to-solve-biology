@@ -66,6 +66,42 @@ ok(sorted(o) == ids[:oi.PER_AUTHOR] and oi.PER_AUTHOR == 10, "one author counts 
 ok(oi.due(None, d, NOW) and not oi.due(d, d, NOW + dt.timedelta(minutes=5)) and oi.due(d, d, NOW + dt.timedelta(minutes=61))
    and oi.due(d, dict(d, open={}), NOW), "pushed when changed, or once an hour")
 
+# The desk checks a review against an exact problem, PR and login, including PRs absent from "open".
+ok(d["reviews"] == {
+    "example-p": [{"pr": 12, "by": "alice"}, {"pr": 13, "by": "bob"}],
+    "example-p-two": [{"pr": 14, "by": "carol"}],
+    "example-q": [{"pr": 18, "by": "frank"}],
+}, "review lookup respects whitelisted problem IDs and logins and contains only numbers and authors")
+bad = [[n, ROWS[0][1], u, None, ""] for n, u in [(True, "alice"), (10_000_000, "bob"), (7, 123), (8, "x\n")]]
+ok(oi.build(bad, KNOWN, "o/r", NOW)["reviews"] == {}, "reject invalid PR numbers and authors")
+ok(len(oi.build(many, KNOWN, "o/r", NOW)["reviews"]["example-p"]) == len(many), "later authors remain reviewable")
+ok(len(oi.build(spam, KNOWN | set(ids), "o/r", NOW)["reviews"]) == len(ids), "author caps apply only to scheduling")
+first = oi.build(same[:1], KNOWN, "o/r", NOW)
+all_prs = oi.build(same[::-1] + same[:1], KNOWN, "o/r", NOW)
+ok(first["open"] == all_prs["open"] and all_prs["reviews"]["example-p"] == [
+    {"pr": row[0], "by": row[2]} for row in same
+], "same author, same problem, all distinct PRs in order, one scheduling entry")
+ok(oi.due(first, all_prs, NOW) and oi.due(all_prs, first, NOW) and not oi.due(all_prs, all_prs, NOW),
+   "new or closed review-only PR triggers a refresh, identical data does not")
+ok(oi.due({k: v for k, v in d.items() if k != "reviews"}, d, NOW), "publish the review map over an older v1 file")
+
+# One maximum-length problem ID per PR exercises the site's byte limit with no repeated keys.
+large = [[9_999_999 - i, "Biology result: " + "x" * 95 + f"{i:05d}", "z" * 34 + f"{i:05d}",
+          "2026-12-09T10:00:00Z", "x"] for i in range(oi.MAX_PRS)]
+large_ids = {row[1].split()[-1] for row in large}
+big = oi.build(large, large_ids, "o/r", NOW)
+raw = oi.encoded(big)
+ok(len(big["reviews"]) == oi.MAX_PRS and len(raw.encode()) <= 2_000_000 and json.loads(raw) == big,
+   "both maps fit in the site reader's byte budget at the scan limit")
+try:
+    oi.encoded({"excess": "x" * oi.MAX_BYTES})
+except SystemExit as e:
+    ok("size limit" in str(e), "refuses to publish a file too large even after compaction")
+else:
+    ok(False, "oversized compact index accepted")
+bounded = oi.build(large + [ROWS[0]], large_ids | KNOWN, "o/r", NOW)
+ok(sum(map(len, bounded["reviews"].values())) == oi.MAX_PRS, "the review map is bounded by the scan limit")
+
 # end to end: a fake gh, the repository as a local bare remote; main must not change
 T = tempfile.mkdtemp()
 try:
@@ -98,6 +134,12 @@ try:
     ok(run("git", "--git-dir", f"{T}/remote.git", "rev-list", "--count", "desk-index").stdout.strip() == "1", "one commit, no history kept")
     r2 = subprocess.run([sys.executable, "-I", tool, "--root", f"{T}/work", "--publish"], capture_output=True, text=True, env=cli)
     ok(r2.returncode == 0 and "unchanged" in r2.stdout, f"unchanged: nothing pushed ({r2.stdout}{r2.stderr})")
+    with open(f"{T}/rows.jsonl", "a") as f:
+        f.write(json.dumps([27, ROWS[0][1], "alice", ROWS[0][3], "x"]) + "\n")
+    extra = subprocess.run([sys.executable, "-I", tool, "--root", f"{T}/work", "--publish"], capture_output=True, text=True, env=cli)
+    updated = json.loads(run("git", "--git-dir", f"{T}/remote.git", "show", "desk-index:open-prs.json").stdout)
+    ok(extra.returncode == 0 and pub["open"] == updated["open"]
+       and updated["reviews"]["example-p"][-1] == {"pr": 27, "by": "alice"}, "publishes a review-only addition")
     with open(f"{T}/rows.jsonl", "w") as f:
         f.write(json.dumps(ROWS[0]) + "\n")
     r3 = subprocess.run([sys.executable, "-I", tool, "--root", f"{T}/work", "--publish"], capture_output=True, text=True, env=cli)

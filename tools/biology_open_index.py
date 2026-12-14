@@ -19,7 +19,9 @@ Which problem a pull request is for, from data the author controls, so everythin
   - else its branch, as tools/oma.sh names it (oma/biology-<id>-<login>-<n>);
 and the id must be a problem of problems/ on main. Handles are GitHub logins (checked); nothing else is copied.
 Output: {"version": 1, "generated_at": ISO, "repo": owner/name, "open": {"<id>": [{"pr": n, "by": login, "at": ISO}]}}
-with at most PER_PROBLEM pull requests per problem (oldest first) and MAX_PRS read in all.
+The scheduling map "open" keeps its per-author and per-problem limits. A separate "reviews" map gives
+{"<id>": [{"pr": n, "by": login}]} for every recognized PR in the same bounded scan (MAX_PRS in all).
+Peer review uses this map to check the PR number, problem and author, including later PRs from the same author.
 
 Env: GH_TOKEN, REPO (owner/name). Tests: tests/test_biology_open_index.py (fake gh, local git remotes).
 """
@@ -47,6 +49,7 @@ PER_PROBLEM = 20
 # PER_AUTHOR oldest open pull requests count, as only those are checked (check.yml's per-author cap, the desk's lease cap).
 PER_AUTHOR = 10
 MAX_PRS = 5000
+MAX_BYTES = 2_000_000  # site reader limit (lib/biology-openprs.ts)
 REFRESH_MIN = 60
 
 
@@ -95,12 +98,17 @@ def list_open(repo):
 
 def build(rows, known, repo, now):
     idx, seen, per_author = {}, set(), {}
+    reviews, listed = {}, set()
     for n, title, login, created, branch in sorted(rows, key=lambda r: r[0] if isinstance(r[0], int) else 0):
-        if not isinstance(n, int) or n < 1 or not LOGIN_RE.match(str(login or "")):
+        if type(n) is not int or not 1 <= n <= 9_999_999 or not isinstance(login, str) or not LOGIN_RE.fullmatch(login):
             continue
         pid = problem_of(title, branch, known)
         if not pid:
             continue
+        # Review eligibility is independent of the sampling rules for scheduling below.
+        if len(listed) < MAX_PRS and n not in listed:
+            reviews.setdefault(pid, []).append({"pr": n, "by": login})
+            listed.add(n)
         who = login.lower()
         if (who, pid) in seen or per_author.get(who, 0) >= PER_AUTHOR:
             continue
@@ -109,7 +117,19 @@ def build(rows, known, repo, now):
         at = created if isinstance(created, str) and ISO_RE.match(created) else None
         idx.setdefault(pid, []).append({"pr": n, "by": login, "at": at})
     open_ = {pid: sorted(v, key=lambda x: x["pr"])[:PER_PROBLEM] for pid, v in sorted(idx.items())}
-    return {"version": 1, "generated_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "repo": repo, "open": open_}
+    return {"version": 1, "generated_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "repo": repo,
+            "open": open_, "reviews": reviews}
+
+
+def encoded(data):
+    """The reader discards an oversized file. Compact a large index before replacing the published one."""
+    text = json.dumps(data, indent=1, sort_keys=True) + "\n"
+    # json.dumps escapes non-ASCII by default, so this is also the byte count.
+    if len(text) > MAX_BYTES:
+        text = json.dumps(data, separators=(",", ":"), sort_keys=True) + "\n"
+    if len(text) > MAX_BYTES:
+        raise SystemExit("open-prs.json exceeds the site's size limit")
+    return text
 
 
 def git(root, *args, check=True, **kw):
@@ -128,7 +148,7 @@ def published(root, branch):
 
 
 def due(old, new, now):
-    if not isinstance(old, dict) or old.get("open") != new["open"] or old.get("repo") != new["repo"]:
+    if not isinstance(old, dict) or any(old.get(k) != new[k] for k in ("open", "reviews", "repo")):
         return True
     try:
         at = dt.datetime.strptime(str(old.get("generated_at")), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
@@ -139,9 +159,9 @@ def due(old, new, now):
 
 def publish(root, branch, data):
     """One commit holding only open-prs.json, pushed to <branch> (that branch only; main is never touched)."""
+    text = encoded(data)
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
-        json.dump(data, f, indent=1, sort_keys=True)
-        f.write("\n")
+        f.write(text)
         path = f.name
     try:
         blob = git(root, "hash-object", "-w", path).stdout.strip()
@@ -173,9 +193,9 @@ def main(argv=None):
     now = dt.datetime.now(dt.timezone.utc)
     data = build(list_open(repo), known_problems(root), repo, now)
     if a.out:
+        text = encoded(data)
         with open(a.out, "w") as f:
-            json.dump(data, f, indent=1, sort_keys=True)
-            f.write("\n")
+            f.write(text)
     n = sum(len(v) for v in data["open"].values())
     if a.publish:
         if due(published(root, a.branch), data, now):
@@ -183,7 +203,7 @@ def main(argv=None):
         else:
             print(f"unchanged: {n} open pull request(s) on {len(data['open'])} problem(s); nothing pushed")
     else:
-        print(json.dumps(data, indent=1, sort_keys=True))
+        print(encoded(data), end="")
     return 0
 
 
